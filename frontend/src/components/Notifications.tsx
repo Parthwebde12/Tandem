@@ -27,6 +27,7 @@ function notificationTitle(kind: string) {
 export default function Notifications() {
   const [open, setOpen] = useState(false);
   const queryClient = useQueryClient();
+  // Poll while the menu is open so new assignments and item updates appear without a page refresh.
   const notificationsQuery = useQuery({
     queryKey: ["notifications"],
     queryFn: () => apiFetch<Page<Notification>>("/notifications?limit=25"),

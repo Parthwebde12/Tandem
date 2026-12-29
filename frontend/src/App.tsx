@@ -10,6 +10,9 @@ import Signup from "./pages/Signup";
 
 export default function App() {
   return (
+    //here routing is defined for the application. The routes are defined using the `Routes` and `Route` components from `react-router-dom`. 
+    // The `RequireAuth` component is used to protect certain routes that require authentication. 
+    // The `Layout` component is used to provide a consistent layout for the protected routes.
     <Routes>
       <Route path="/" element={<Preview />} />
       <Route path="/login" element={<Login />} />
