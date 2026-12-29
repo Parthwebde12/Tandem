@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import socketio
 from sqlalchemy import select
@@ -91,6 +92,29 @@ def emit_event(event: str, data: dict[str, Any], room: str) -> None:
         )
     except RuntimeError as exc:
         log.warning("failed to schedule realtime event %s: %s", event, exc)
+
+
+def emit_work_item_event(
+    event_type: str,
+    *,
+    team_id: UUID | str,
+    item_id: UUID | str,
+    version: int,
+    actor_id: UUID | str,
+    payload: dict[str, Any] | None = None,
+) -> None:
+    """Emit a versioned task/approval event to the item's team room."""
+    envelope: dict[str, Any] = {
+        "event_id": str(uuid4()),
+        "event_type": event_type,
+        "team_id": str(team_id),
+        "item_id": str(item_id),
+        "version": version,
+        "actor_id": str(actor_id),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "payload": payload or {},
+    }
+    emit_event(event_type, envelope, room=team_room(team_id))
 
 
 @sio.event
