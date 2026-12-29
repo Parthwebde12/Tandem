@@ -7,6 +7,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import selectinload
 
 from app.deps import CurrentUser, DatabaseSession, ItemAccess, TeamMembership
+from app.realtime import emit_work_item_event
 from app.models import (
     Comment,
     ItemEvent,
@@ -52,6 +53,38 @@ def item_json(item) -> ItemRead:
     return ItemRead.model_validate(item)
 
 
+TRANSITION_EVENT_TYPES = {
+    "submit_for_approval": "approval.submitted",
+    "approve": "approval.approved",
+    "reject": "approval.rejected",
+    "resolve": "task.status_changed",
+    "close": "task.status_changed",
+    "reopen": "task.status_changed",
+}
+
+
+def _emit_after_commit(
+    response: JSONResponse,
+    event_type: str,
+    *,
+    team_id: UUID,
+    item_id: UUID,
+    version: int,
+    actor_id: UUID,
+    payload: dict | None = None,
+) -> JSONResponse:
+    if response.headers.get("Idempotent-Replay") != "true":
+        emit_work_item_event(
+            event_type,
+            team_id=team_id,
+            item_id=item_id,
+            version=version,
+            actor_id=actor_id,
+            payload=payload,
+        )
+    return response
+
+
 @router.get("/teams/{team_id}/members", response_model=list[MemberRead])
 def list_members(team_id: UUID, membership: TeamMembership, db: DatabaseSession):
     rows = db.execute(
@@ -78,14 +111,33 @@ def create_item(
     db: DatabaseSession,
     idempotency_key: IdempotencyKey = None,
 ) -> JSONResponse:
-    return run_idempotent(
+    created: dict = {}
+
+    def _action():
+        item = work_items.create_item(db, user, membership, team_id, payload)
+        created["item"] = item
+        return item_json(item)
+
+    response = run_idempotent(
         db,
         user,
         idempotency_key,
         fingerprint(request, payload),
-        lambda: item_json(work_items.create_item(db, user, membership, team_id, payload)),
+        _action,
         status.HTTP_201_CREATED,
     )
+    if "item" in created:
+        item = created["item"]
+        _emit_after_commit(
+            response,
+            "task.created",
+            team_id=item.team_id,
+            item_id=item.id,
+            version=item.version,
+            actor_id=user.id,
+            payload={"state": item.state.value, "priority": item.priority.value},
+        )
+    return response
 
 
 @router.get("/items", response_model=Page[ItemRead])
@@ -191,14 +243,32 @@ def add_comment(
     db: DatabaseSession,
     idempotency_key: IdempotencyKey = None,
 ) -> JSONResponse:
-    return run_idempotent(
+    created: dict = {}
+
+    def _action():
+        comment = work_items.add_comment(db, ctx, payload.body)
+        created["comment"] = comment
+        return CommentRead.model_validate(comment)
+
+    response = run_idempotent(
         db,
         ctx.user,
         idempotency_key,
         fingerprint(request, payload),
-        lambda: CommentRead.model_validate(work_items.add_comment(db, ctx, payload.body)),
+        _action,
         status.HTTP_201_CREATED,
     )
+    if "comment" in created:
+        _emit_after_commit(
+            response,
+            "task.updated",
+            team_id=ctx.item.team_id,
+            item_id=ctx.item.id,
+            version=ctx.item.version,
+            actor_id=ctx.user.id,
+            payload={"action": "comment", "comment_id": str(created["comment"].id)},
+        )
+    return response
 
 
 @router.patch("/items/{item_id}", response_model=ItemRead)
@@ -209,13 +279,32 @@ def update_item(
     db: DatabaseSession,
     idempotency_key: IdempotencyKey = None,
 ) -> JSONResponse:
-    return run_idempotent(
+    updated: dict = {}
+
+    def _action():
+        item = work_items.update_fields(db, ctx, payload)
+        updated["item"] = item
+        return item_json(item)
+
+    response = run_idempotent(
         db,
         ctx.user,
         idempotency_key,
         fingerprint(request, payload),
-        lambda: item_json(work_items.update_fields(db, ctx, payload)),
+        _action,
     )
+    if "item" in updated:
+        item = updated["item"]
+        _emit_after_commit(
+            response,
+            "task.updated",
+            team_id=item.team_id,
+            item_id=item.id,
+            version=item.version,
+            actor_id=ctx.user.id,
+            payload={"action": "edit"},
+        )
+    return response
 
 
 @router.post("/items/{item_id}/claim", response_model=ItemRead)
@@ -225,13 +314,32 @@ def claim_item(
     db: DatabaseSession,
     idempotency_key: IdempotencyKey = None,
 ) -> JSONResponse:
-    return run_idempotent(
+    updated: dict = {}
+
+    def _action():
+        item = work_items.claim(db, ctx)
+        updated["item"] = item
+        return item_json(item)
+
+    response = run_idempotent(
         db,
         ctx.user,
         idempotency_key,
         fingerprint(request, None),
-        lambda: item_json(work_items.claim(db, ctx)),
+        _action,
     )
+    if "item" in updated:
+        item = updated["item"]
+        _emit_after_commit(
+            response,
+            "task.assigned",
+            team_id=item.team_id,
+            item_id=item.id,
+            version=item.version,
+            actor_id=ctx.user.id,
+            payload={"action": "claim", "owner_id": str(item.owner_id)},
+        )
+    return response
 
 
 @router.post("/items/{item_id}/release", response_model=ItemRead)
@@ -242,13 +350,32 @@ def release_item(
     db: DatabaseSession,
     idempotency_key: IdempotencyKey = None,
 ) -> JSONResponse:
-    return run_idempotent(
+    updated: dict = {}
+
+    def _action():
+        item = work_items.release(db, ctx, payload.version)
+        updated["item"] = item
+        return item_json(item)
+
+    response = run_idempotent(
         db,
         ctx.user,
         idempotency_key,
         fingerprint(request, payload),
-        lambda: item_json(work_items.release(db, ctx, payload.version)),
+        _action,
     )
+    if "item" in updated:
+        item = updated["item"]
+        _emit_after_commit(
+            response,
+            "task.assigned",
+            team_id=item.team_id,
+            item_id=item.id,
+            version=item.version,
+            actor_id=ctx.user.id,
+            payload={"action": "release", "owner_id": None},
+        )
+    return response
 
 
 @router.post("/items/{item_id}/assign", response_model=ItemRead)
@@ -259,15 +386,32 @@ def assign_item(
     db: DatabaseSession,
     idempotency_key: IdempotencyKey = None,
 ) -> JSONResponse:
-    return run_idempotent(
+    updated: dict = {}
+
+    def _action():
+        item = work_items.assign(db, ctx, payload.version, payload.assignee_id)
+        updated["item"] = item
+        return item_json(item)
+
+    response = run_idempotent(
         db,
         ctx.user,
         idempotency_key,
         fingerprint(request, payload),
-        lambda: item_json(
-            work_items.assign(db, ctx, payload.version, payload.assignee_id)
-        ),
+        _action,
     )
+    if "item" in updated:
+        item = updated["item"]
+        _emit_after_commit(
+            response,
+            "task.assigned",
+            team_id=item.team_id,
+            item_id=item.id,
+            version=item.version,
+            actor_id=ctx.user.id,
+            payload={"action": "assign", "assignee_id": str(payload.assignee_id)},
+        )
+    return response
 
 
 @router.post("/items/{item_id}/transition", response_model=ItemRead)
@@ -278,13 +422,39 @@ def transition_item(
     db: DatabaseSession,
     idempotency_key: IdempotencyKey = None,
 ) -> JSONResponse:
-    return run_idempotent(
+    from_state = ctx.item.state
+    rule = work_items.TRANSITIONS.get((from_state, payload.to_state))
+    updated: dict = {}
+
+    def _action():
+        item = work_items.transition(db, ctx, payload)
+        updated["item"] = item
+        return item_json(item)
+
+    response = run_idempotent(
         db,
         ctx.user,
         idempotency_key,
         fingerprint(request, payload),
-        lambda: item_json(work_items.transition(db, ctx, payload)),
+        _action,
     )
+    if "item" in updated and rule is not None:
+        item = updated["item"]
+        event_type = TRANSITION_EVENT_TYPES.get(rule.action, "task.status_changed")
+        _emit_after_commit(
+            response,
+            event_type,
+            team_id=item.team_id,
+            item_id=item.id,
+            version=item.version,
+            actor_id=ctx.user.id,
+            payload={
+                "action": rule.action,
+                "from_state": from_state.value,
+                "to_state": item.state.value,
+            },
+        )
+    return response
 
 
 @router.get("/notifications", response_model=Page[NotificationRead])
