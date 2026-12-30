@@ -26,6 +26,8 @@ const REALTIME_EVENTS = [
 ] as const;
 
 const MAX_SEEN_EVENTS = 500;
+const SOCKET_URL =
+  import.meta.env.VITE_SOCKET_URL?.trim().replace(/\/+$/, "") || undefined;
 
 export function SocketProvider({ children }: { children: ReactNode }) {
   const { user } = useAuth();
@@ -38,9 +40,10 @@ export function SocketProvider({ children }: { children: ReactNode }) {
       return;
     }
 
-    const socket: Socket = io({
+    const socket: Socket = io(SOCKET_URL, {
       auth: { token },
       path: "/socket.io",
+      transports: ["polling", "websocket"],
       reconnection: true,
       reconnectionAttempts: Infinity,
       reconnectionDelay: 1000,
